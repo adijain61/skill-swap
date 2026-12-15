@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SkillSwap — Peer Skill Exchange</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/lucide@0.469.0/dist/umd/lucide.min.js"></script>
+<style>
+  body { background:#f8fafc; }
+  .scrollbar-none::-webkit-scrollbar { display:none; }
+  .scrollbar-none { scrollbar-width:none; }
+</style>
+</head>
+<body class="text-slate-800">
+<div id="root"></div>
+
+<script type="text/babel">
+const { useState, useEffect, useMemo } = React;
+
+/* ---------------------------------------------------------------
+   Constants & helpers
+---------------------------------------------------------------- */
+const KEY = "skillswap_state_v1";
+const H = 3600000, MIN = 60000;
+const CATEGORIES = ["Programming", "Languages", "Music", "Design", "Academics"];
+const LEVELS = ["Beginner", "Intermediate", "Advanced"];
+const GUEST = "guest";
+
+const fmt = (ts) =>
+  new Date(ts).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: true });
+const fmtRange = (start, dur) =>
+  fmt(start) + " – " + new Date(start + dur * MIN).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true });
+
+const nameOf = (S, id) => (id === GUEST ? "Guest Learner" : (S.members.find((m) => m.id === id) || {}).name || "Unknown");
+const balanceOf = (S, uid) => 10 + S.ledger.filter((l) => l.userId === uid && l.type !== "Initial Grant").reduce((a, l) => a + l.amount, 0);
+const openSlots = (o, now) => o.slots.filter((s) => !s.bookingId && s.start > now).length;
+const avgRating = (o) => (o.ratingCount ? o.ratingSum / o.ratingCount : 0);
+
+/* ---------------------------------------------------------------
+   Seed data (relative to Date.now())
+---------------------------------------------------------------- */
+function buildSeed() {
+  const now = Date.now();
+  const dayAt = (d, h) => { const x = new Date(now); x.setHours(h, 0, 0, 0); x.setDate(x.getDate() + d); return x.getTime(); };
+
+  const members = [
+    { id: "m1", name: "Aarav Sharma", color: "bg-indigo-500" },
+    { id: "m2", name: "Priya Nair", color: "bg-pink-500" },
+    { id: "m3", name: "Rohan Verma", color: "bg-emerald-500" },
+    { id: "m4", name: "Meera Iyer", color: "bg-amber-500" },
+  ];
+
+  const O = [
+    ["o1","Python for Absolute Beginners","m1","Programming","Beginner",60,3,4.8,14,[[1,10],[2,15],[4,11],[6,17]]],
+    ["o2","Git & GitHub Essentials","m1","Programming","Beginner",30,3,4.5,9,[[1,16],[3,10],[5,14]]],
+    ["o3","Spoken French Basics","m2","Languages","Beginner",60,3,4.6,8,[[1,11],[2,18],[5,10]]],
+    ["o4","Hindustani Vocal Warm-ups","m2","Music","Beginner",30,1,4.2,5,[[2,9],[3,17],[6,12]]],
+    ["o5","System Design Interviews","m3","Programming","Advanced",60,5,4.9,11,[[1,15],[3,14],[5,18]]],
+    ["o6","Figma UI Crash Course","m3","Design","Beginner",30,2,4.4,7,[[2,12],[4,16],[7,10]]],
+    ["o7","React Hooks Deep Dive","m3","Programming","Intermediate",60,4,4.7,10,[[2,10],[4,15],[6,11]]],
+    ["o8","Guitar Chords in a Day","m4","Music","Beginner",60,3,4.3,6,[[1,18],[3,11],[6,16]]],
+    ["o9","Calculus Problem Solving","m4","Academics","Intermediate",30,2,4.1,4,[[2,17],[5,9],[7,15]]],
+    ["o10","Brand Identity Basics","m4","Design","Intermediate",60,4,4.6,6,[]],
+    ["o11","Advanced Algorithms Practice","m1","Programming","Advanced",60,5,4.9,9,[[2,14],[4,10],[7,16]]],
+    ["o12","IELTS Speaking Coaching","m2","Languages","Intermediate",30,2,4.5,12,[[1,14],[3,15],[6,9]]],
+    ["o13","Physics Mechanics Revision","m3","Academics","Advanced",60,4,4.0,3,[[3,18],[5,12]]],
+    ["o14","Digital Illustration Basics","m4","Design","Beginner",30,1,4.4,8,[[1,10],[4,12],[5,17]]],
+    ["o15","Spanish for Travellers","m1","Languages","Beginner",30,1,4.2,5,[[2,10],[3,13],[6,15]]],
+  ];
+
+  const offers = O.map(([id, title, mentorId, category, level, duration, cost, r, n, sl]) => ({
+    id, title, mentorId, category, level, duration, cost,
+    ratingSum: Math.round(r * n * 10) / 10, ratingCount: n,
+    slots: sl.map(([d, h], i) => ({ id: `${id}-s${i}`, start: dayAt(d, h), bookingId: null })),
+  }));
+  const offer = (id) => offers.find((o) => o.id === id);
+
+  const bookings = [];
+  const ledger = [];
+  let lid = 1;
+  const L = (userId, ts, type, amount, title, bookingId) =>
+    ledger.push({ id: "L" + lid++, userId, ts, type, amount, title: title || "", bookingId: bookingId || "—" });
+
+  members.forEach((m) => L(m.id, now - 10 * 24 * H, "Initial Grant", 10, "Welcome credits"));
+
+  // helper to add a seeded booking with a dedicated slot
+  const addBooking = ({ id, offerId, learnerId, start, status, rating = null, slotId = null, bookedTs }) => {
+    const o = offer(offerId);
+    let sid = slotId;
+    if (!sid && start !== undefined && o) {
+      sid = `${offerId}-seed-${id}`;
+      o.slots.push({ id: sid, start, bookingId: id });
+    }
+    bookings.push({
+      id, offerId, slotId: sid, learnerId, mentorId: o.mentorId, start, duration: o.duration,
+      cost: o.cost, title: o.title, status, rating, createdAt: bookedTs, completedAt: status === "Completed" ? start + o.duration * MIN : null,
+    });
+    return o;
+  };
+
+  // Priya's history: two completed sessions with Aarav (-6 total)
+  let o = addBooking({ id: "BK-1001", offerId: "o1", learnerId: "m2", start: now - 3 * 24 * H, status: "Completed", rating: 5, bookedTs: now - 4 * 24 * H });
+  L("m2", now - 4 * 24 * H, "Booking", -3, o.title, "BK-1001"); L("m1", now - 3 * 24 * H + 2 * H, "Earning", 3, o.title, "BK-1001");
+  o = addBooking({ id: "BK-1002", offerId: "o2", learnerId: "m2", start: now - 2 * 24 * H, status: "Completed", rating: 4, bookedTs: now - 3 * 24 * H });
+  L("m2", now - 3 * 24 * H, "Booking", -3, o.title, "BK-1002"); L("m1", now - 2 * 24 * H + 1 * H, "Earning", 3, o.title, "BK-1002");
+
+  // Aarav's completed, unrated session (mentor Meera)
+  o = addBooking({ id: "BK-1003", offerId: "o9", learnerId: "m1", start: now - 26 * H, status: "Completed", rating: null, bookedTs: now - 2 * 24 * H });
+  L("m1", now - 2 * 24 * H, "Booking", -2, o.title, "BK-1003"); L("m4", now - 25 * H, "Earning", 2, o.title, "BK-1003");
+
+  // Aarav's two active bookings: +5h (cost 3) and +1h (cost 3)
+  o = addBooking({ id: "BK-1004", offerId: "o8", learnerId: "m1", start: now + 5 * H, status: "Booked", bookedTs: now - 3 * H });
+  L("m1", now - 3 * H, "Booking", -3, o.title, "BK-1004");
+  o = addBooking({ id: "BK-1005", offerId: "o3", learnerId: "m1", start: now + 1 * H, status: "Booked", bookedTs: now - 2 * H });
+  L("m1", now - 2 * H, "Booking", -2 - 1, o.title, "BK-1005");
+
+  // Rohan is mentor; started 1h ago, learner Meera (cost 2)
+  o = addBooking({ id: "BK-1006", offerId: "o6", learnerId: "m4", start: now - 1 * H, status: "Booked", bookedTs: now - 5 * H });
+  L("m4", now - 5 * H, "Booking", -2, o.title, "BK-1006");
+
+  // Fully booked offer (o10): both slots taken by guests, no ledger impact on members
+  const o10 = offer("o10");
+  [[3, 14, "BK-1007"], [4, 11, "BK-1008"]].forEach(([d, h, id]) => {
+    addBooking({ id, offerId: "o10", learnerId: GUEST, start: dayAt(d, h), status: "Booked", bookedTs: now - 6 * H });
+  });
+
+  // Balance seed ledgers to targets (legacy earnings from guest learners)
+  const targets = { m1: 10, m2: 4, m3: 10, m4: 10 };
+  let legacy = 1;
+  members.forEach((m) => {
+    let diff = targets[m.id] - (10 + ledger.filter((l) => l.userId === m.id && l.type !== "Initial Grant").reduce((a, l) => a + l.amount, 0));
+    const mine = offers.filter((x) => x.mentorId === m.id);
+    while (diff > 0 && mine.length) {
+      const c = Math.min(diff, 5), id = "BK-09" + String(legacy++).padStart(2, "0"), ts = now - (6 + legacy) * 24 * H;
+      bookings.push({ id, offerId: mine[0].id, slotId: null, learnerId: GUEST, mentorId: m.id, start: ts, duration: 30, cost: c, title: mine[0].title + " (earlier workshop)", status: "Completed", rating: null, createdAt: ts - H, completedAt: ts + 30 * MIN });
+      L(m.id, ts + H, "Earning", c, mine[0].title + " (earlier workshop)", id);
+      diff -= c;
+    }
+  });
+
+  return { members, offers, bookings, ledger, currentUserId: "m1", nextBk: 2001, nextLedger: lid, nextOffer: 100 };
+}
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(KEY);
+    if (raw) { const s = JSON.parse(raw); if (s && s.members && s.offers && s.ledger) return s; }
+  } catch (e) {}
+  return buildSeed();
+}
+
+/* ---------------------------------------------------------------
+   Small UI pieces
+---------------------------------------------------------------- */
+const Icon = ({ name, cls = "w-4 h-4" }) => {
+  const html = useMemo(() => `<i data-lucide="${name}" class="${cls}"></i>`, [name, cls]);
+  return <span className="inline-flex items-center" dangerouslySetInnerHTML={{ __html: html }} />;
+};
+
+const levelStyle = { Beginner: "bg-green-100 text-green-700", Intermediate: "bg-amber-100 text-amber-700", Advanced: "bg-rose-100 text-rose-700" };
+const LevelBadge = ({ level }) => <span className={`text-xs font-semibold px-2 py-0.5 rounded-full ${levelStyle[level]}`}>{level}</span>;
+
+const Empty = ({ icon, title, text }) => (
+  <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center text-slate-500">
+    <div className="flex justify-center mb-2 text-slate-400"><Icon name={icon} cls="w-8 h-8" /></div>
+    <p className="font-semibold text-slate-700">{title}</p>
+    <p className="text-sm mt-1">{text}</p>
+  </div>
+);
+
+const Modal = ({ title, onClose, children, wide }) => (
+  <div className="fixed inset-0 z-40 flex items-end sm:items-center justify-center bg-slate-900/50 p-0 sm:p-4" onClick={onClose}>
+    <div className={`bg-white w-full ${wide ? "sm:max-w-2xl" : "sm:max-w-md"} rounded-t-2xl sm:rounded-2xl shadow-xl max-h-[90vh] overflow-y-auto`} onClick={(e) => e.stopPropagation()}>
+      <div className="flex items-center justify-between px-5 py-4 border-b sticky top-0 bg-white z-10">
+        <h3 className="font-bold text-lg">{title}</h3>
+        <button onClick={onClose} className="p-1 rounded hover:bg-slate-100" aria-label="Close"><Icon name="x" cls="w-5 h-5" /></button>
+      </div>
+      <div className="p-5">{children}</div>
+    </div>
+  </div>
+);
+
+const Stars = ({ value, onChange }) => (
+  <div className="flex gap-1">
+    {[1, 2, 3, 4, 5].map((n) => (
+      <button key={n} type="button" onClick={() => onChange(n)} className={`text-2xl leading-none ${n <= value ? "text-amber-400" : "text-slate-300"} hover:scale-110 transition`} aria-label={`${n} star`}>★</button>
+    ))}
+  </div>
+);
+
+/* ---------------------------------------------------------------
+   Marketplace
+---------------------------------------------------------------- */
+function OfferCard({ o, S, now, me, onBook }) {
+  const open = openSlots(o, now);
+  const full = open === 0;
+  return (
+    <div className="bg-white rounded-xl border border-slate-200 shadow-sm p-4 flex flex-col gap-3 hover:shadow-md transition">
+      <div className="flex items-start justify-between gap-2">
+        <h3 className="font-bold leading-snug">{o.title}</h3>
+        <span className="shrink-0 flex items-center gap-1 bg-indigo-50 text-indigo-700 font-bold text-sm px-2 py-1 rounded-lg"><Icon name="coins" />{o.cost}</span>
+      </div>
+      <p className="text-sm text-slate-600 flex items-center gap-1"><Icon name="user" />{nameOf(S, o.mentorId)}{o.mentorId === me && <span className="ml-1 text-xs bg-slate-100 px-1.5 rounded">You</span>}</p>
+      <div className="flex flex-wrap gap-2 items-center text-xs">
+        <span className="bg-slate-100 px-2 py-0.5 rounded-full font-medium">{o.category}</span>
+        <LevelBadge level={o.level} />
+        <span className="flex items-center gap-1 text-slate-600"><Icon name="clock" cls="w-3.5 h-3.5" />{o.duration} min</span>
+      </div>
+      <div className="flex items-center justify-between text-sm">
+        <span className="text-amber-500 font-semibold">{o.ratingCount ? <>★ {avgRating(o).toFixed(1)} <span className="text-slate-400 font-normal">({o.ratingCount} reviews)</span></> : <span className="text-slate-400">No ratings yet</span>}</span>
+        <span className={full ? "text-rose-600 font-semibold" : "text-emerald-600 font-semibold"}>{full ? "Fully Booked" : `${open} open slot${open > 1 ? "s" : ""}`}</span>
+      </div>
+      <button disabled={full} onClick={() => onBook(o)} className={`mt-auto w-full py-2 rounded-lg font-semibold text-sm transition ${full ? "bg-slate-200 text-slate-500 cursor-not-allowed" : "bg-indigo-600 text-white hover:bg-indigo-700"}`}>
+        {full ? "Fully Booked" : "Book Session"}
+      </button>
+    </div>
+  );
+}
+
+function BookModal({ offer, S, now, me, onClose, onConfirm }) {
+  const [showTaken, setShowTaken] = useState(false);
+  const [error, setError] = useState("");
+  const slots = [...offer.slots].sort((a, b) => a.start - b.start);
+  const visible = slots.filter((s) => showTaken || (!s.bookingId && s.start > now));
+  const attempt = (slot) => {
+    const err = onConfirm(offer, slot);
+    if (err) setError(err);
+  };
+  return (
+    <Modal title={`Book: ${offer.title}`} onClose={onClose} wide>
+      <div className="text-sm text-slate-600 mb-3">
+        Mentor <b>{nameOf(S, offer.mentorId)}</b> · {offer.duration} min · <b>{offer.cost}</b> credit{offer.cost > 1 ? "s" : ""} · Your balance: <b>{balanceOf(S, me)}</b>
+      </div>
+      {error && (
+        <div className="mb-3 flex gap-2 items-start bg-rose-50 border border-rose-200 text-rose-700 rounded-lg p-3 text-sm" role="alert">
+          <Icon name="alert-circle" cls="w-4 h-4 mt-0.5 shrink-0" /><span>{error}</span>
+        </div>
+      )}
+      <label className="flex items-center gap-2 text-sm mb-3 cursor-pointer select-none">
+        <input type="checkbox" checked={showTaken} onChange={(e) => setShowTaken(e.target.checked)} />
+        Show taken / past slots (for testing blocked slots)
+      </label>
+      {visible.length === 0 ? (
+        <Empty icon="calendar-x" title="No open slots" text="Toggle “Show taken / past slots” to see all slots." />
+      ) : (
+        <ul className="space-y-2">
+          {visible.map((s) => {
+            const past = s.start <= now, taken = !!s.bookingId;
+            return (
+              <li key={s.id} className="flex items-center justify-between gap-2 border rounded-lg p-3">
+                <div>
+                  <p className="font-medium text-sm">{fmtRange(s.start, offer.duration)}</p>
+                  <p className={`text-xs font-semibold ${taken ? "text-rose-600" : past ? "text-slate-500" : "text-emerald-600"}`}>
+                    {taken ? "Taken" : past ? "Past" : "Available"}
+                  </p>
+                </div>
+                <button onClick={() => attempt(s)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold ${taken || past ? "bg-slate-100 text-slate-600 hover:bg-slate-200" : "bg-indigo-600 text-white hover:bg-indigo-700"}`}>
+                  {taken || past ? "Try booking" : "Book"}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </Modal>
+  );
+}
+
+function Marketplace({ S, now, me, onBook }) {
+  const [q, setQ] = useState("");
+  const [cat, setCat] = useState("All");
+  const [lvl, setLvl] = useState("All");
+  const [sort, setSort] = useState("rating");
+  const list = useMemo(() => {
+    const t = q.trim().toLowerCase();
+    let r = S.offers.filter((o) =>
+      (!t || o.title.toLowerCase().includes(t) || nameOf(S, o.mentorId).toLowerCase().includes(t)) &&
+      (cat === "All" || o.category === cat) && (lvl === "All" || o.level === lvl));
+    r = [...r].sort((a, b) =>
+      sort === "rating" ? avgRating(b) - avgRating(a) || b.ratingCount - a.ratingCount
+      : sort === "costAsc" ? a.cost - b.cost : b.cost - a.cost);
+    return r;
+  }, [S.offers, q, cat, lvl, sort]);
+  const sel = "border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400";
+  return (
+    <div>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-5">
+        <div className="relative">
+          <span className="absolute left-3 top-2.5 text-slate-400"><Icon name="search" /></span>
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search title or mentor…" className={`${sel} w-full pl-9`} />
+        </div>
+        <select value={cat} onChange={(e) => setCat(e.target.value)} className={sel}>
+          <option value="All">All categories</option>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+        </select>
+        <select value={lvl} onChange={(e) => setLvl(e.target.value)} className={sel}>
+          <option value="All">All levels</option>{LEVELS.map((c) => <option key={c}>{c}</option>)}
+        </select>
+        <select value={sort} onChange={(e) => setSort(e.target.value)} className={sel}>
+          <option value="rating">Highest Rating</option>
+          <option value="costAsc">Cost: Low to High</option>
+          <option value="costDesc">Cost: High to Low</option>
+        </select>
+      </div>
+      <p className="text-sm text-slate-500 mb-3">{list.length} offer{list.length !== 1 ? "s" : ""} found</p>
+      {list.length === 0 ? (
+        <Empty icon="search-x" title="No matching offers" text="Try clearing the search or changing the filters." />
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+          {list.map((o) => <OfferCard key={o.id} o={o} S={S} now={now} me={me} onBook={onBook} />)}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   Wallet
+---------------------------------------------------------------- */
+function Wallet({ S, me }) {
+  const rows = S.ledger.filter((l) => l.userId === me).sort((a, b) => b.ts - a.ts || (b.id > a.id ? 1 : -1));
+  const bal = balanceOf(S, me);
+  const others = rows.filter((l) => l.type !== "Initial Grant").reduce((a, l) => a + l.amount, 0);
+  const typeStyle = { "Initial Grant": "bg-blue-100 text-blue-700", Booking: "bg-rose-100 text-rose-700", Refund: "bg-amber-100 text-amber-700", Earning: "bg-emerald-100 text-emerald-700" };
+  return (
+    <div className="space-y-5">
+      <div className="bg-gradient-to-r from-indigo-600 to-violet-600 text-white rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <p className="text-indigo-100 text-sm">{nameOf(S, me)}'s balance</p>
+          <p className="text-5xl font-extrabold mt-1" data-testid="balance">{bal} <span className="text-xl font-semibold">credits</span></p>
+        </div>
+        <div className="bg-white/15 rounded-xl px-4 py-3 text-sm">
+          <p className="font-semibold flex items-center gap-1"><Icon name="check-circle" /> Ledger reconciled</p>
+          <p className="text-indigo-100">10 (grant) {others >= 0 ? "+" : "−"} {Math.abs(others)} = <b>{10 + others}</b></p>
+        </div>
+      </div>
+      {rows.length === 0 ? <Empty icon="wallet" title="No transactions" text="Your ledger is empty." /> : (
+        <div className="bg-white rounded-xl border overflow-x-auto">
+          <table className="w-full text-sm min-w-[640px]">
+            <thead className="bg-slate-50 text-left text-slate-500">
+              <tr><th className="p-3">Date / Time</th><th className="p-3">Type</th><th className="p-3 text-right">Amount</th><th className="p-3">Related Session / Offer</th><th className="p-3">Booking ID</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((l) => (
+                <tr key={l.id} className="border-t">
+                  <td className="p-3 whitespace-nowrap">{fmt(l.ts)}</td>
+                  <td className="p-3"><span className={`px-2 py-0.5 rounded-full text-xs font-semibold ${typeStyle[l.type]}`}>{l.type}</span></td>
+                  <td className={`p-3 text-right font-bold ${l.amount >= 0 ? "text-emerald-600" : "text-rose-600"}`}>{l.amount >= 0 ? "+" : ""}{l.amount}</td>
+                  <td className="p-3">{l.title || "—"}</td>
+                  <td className="p-3 font-mono text-xs">{l.bookingId}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   My Sessions (learner view)
+---------------------------------------------------------------- */
+function RateBox({ onSubmit }) {
+  const [v, setV] = useState(0);
+  return (
+    <div className="flex flex-wrap items-center gap-3 mt-2">
+      <Stars value={v} onChange={setV} />
+      <button onClick={() => onSubmit(v)} className="px-3 py-1.5 bg-indigo-600 text-white rounded-lg text-sm font-semibold hover:bg-indigo-700">Submit rating</button>
+    </div>
+  );
+}
+
+function Sessions({ S, now, me, onCancel, onRate }) {
+  const mine = S.bookings.filter((b) => b.learnerId === me).sort((a, b) => a.start - b.start);
+  const groups = [["Booked", "Upcoming / Active"], ["Completed", "Completed"], ["Cancelled", "Cancelled"]];
+  if (mine.length === 0) return <Empty icon="calendar" title="No sessions yet" text="Book a session from the Skill Marketplace." />;
+  const active = mine.filter((b) => b.status === "Booked").length;
+  return (
+    <div className="space-y-6">
+      <p className="text-sm text-slate-600">Active bookings: <b>{active} / 3</b></p>
+      {groups.map(([st, label]) => {
+        const items = mine.filter((b) => b.status === st);
+        return (
+          <section key={st}>
+            <h3 className="font-bold mb-2">{label} <span className="text-slate-400 font-normal">({items.length})</span></h3>
+            {items.length === 0 ? <p className="text-sm text-slate-400 mb-2">Nothing here.</p> : (
+              <div className="space-y-3">
+                {items.map((b) => {
+                  const hrs = (b.start - now) / H;
+                  return (
+                    <div key={b.id} className="bg-white border rounded-xl p-4">
+                      <div className="flex flex-wrap justify-between gap-2">
+                        <div>
+                          <p className="font-bold">{b.title}</p>
+                          <p className="text-sm text-slate-600">with {nameOf(S, b.mentorId)} · {fmtRange(b.start, b.duration)}</p>
+                          <p className="text-xs text-slate-500 mt-1 font-mono">{b.id} · {b.cost} credit{b.cost > 1 ? "s" : ""}</p>
+                        </div>
+                        <span className={`self-start text-xs font-semibold px-2 py-1 rounded-full ${st === "Booked" ? "bg-indigo-100 text-indigo-700" : st === "Completed" ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600"}`}>{st}</span>
+                      </div>
+                      {st === "Booked" && (
+                        <div className="mt-3 flex flex-wrap items-center gap-3">
+                          <button onClick={() => onCancel(b)} className="px-3 py-1.5 border border-rose-300 text-rose-600 rounded-lg text-sm font-semibold hover:bg-rose-50">Cancel session</button>
+                          <span className="text-xs text-slate-500">
+                            {b.start <= now ? "Already started" : hrs >= 2 ? `Starts in ${hrs.toFixed(1)}h — 100% refund (${b.cost})` : `Starts in ${(hrs * 60).toFixed(0)} min — 50% refund (${Math.floor(b.cost * 0.5)})`}
+                          </span>
+                        </div>
+                      )}
+                      {st === "Completed" && (b.rating ? (
+                        <p className="mt-2 text-amber-500 font-semibold">You rated: {"★".repeat(b.rating)}<span className="text-slate-300">{"★".repeat(5 - b.rating)}</span></p>
+                      ) : (
+                        <div className="mt-2"><p className="text-sm text-slate-600">Rate this session (1–5 stars):</p><RateBox onSubmit={(v) => onRate(b, v)} /></div>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   Mentor Desk
+---------------------------------------------------------------- */
+function CreateOffer({ onCreate }) {
+  const blank = { title: "", category: "Programming", level: "Beginner", duration: 60, cost: 2, slots: [""] };
+  const [f, setF] = useState(blank);
+  const [err, setErr] = useState("");
+  const inp = "border border-slate-300 rounded-lg px-3 py-2 text-sm w-full focus:outline-none focus:ring-2 focus:ring-indigo-400";
+  const submit = (e) => {
+    e.preventDefault();
+    const res = onCreate(f);
+    if (res) setErr(res); else { setErr(""); setF(blank); }
+  };
+  return (
+    <form onSubmit={submit} className="bg-white border rounded-xl p-4 space-y-3">
+      <h3 className="font-bold flex items-center gap-2"><Icon name="plus-circle" /> Create a skill offer</h3>
+      {err && <div className="bg-rose-50 border border-rose-200 text-rose-700 text-sm rounded-lg p-2" role="alert">{err}</div>}
+      <input className={inp} placeholder="Offer title" value={f.title} onChange={(e) => setF({ ...f, title: e.target.value })} />
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        <select className={inp} value={f.category} onChange={(e) => setF({ ...f, category: e.target.value })}>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select>
+        <select className={inp} value={f.level} onChange={(e) => setF({ ...f, level: e.target.value })}>{LEVELS.map((c) => <option key={c}>{c}</option>)}</select>
+        <select className={inp} value={f.duration} onChange={(e) => setF({ ...f, duration: +e.target.value })}><option value={30}>30 min</option><option value={60}>60 min</option></select>
+        <input type="number" min="1" max="5" className={inp} value={f.cost} onChange={(e) => setF({ ...f, cost: e.target.value })} placeholder="Cost 1–5" />
+      </div>
+      <div className="space-y-2">
+        <p className="text-sm font-medium">Time slots</p>
+        {f.slots.map((s, i) => (
+          <div key={i} className="flex gap-2">
+            <input type="datetime-local" className={inp} value={s} onChange={(e) => { const n = [...f.slots]; n[i] = e.target.value; setF({ ...f, slots: n }); }} />
+            {f.slots.length > 1 && <button type="button" onClick={() => setF({ ...f, slots: f.slots.filter((_, j) => j !== i) })} className="px-2 text-rose-500"><Icon name="trash-2" /></button>}
+          </div>
+        ))}
+        <button type="button" onClick={() => setF({ ...f, slots: [...f.slots, ""] })} className="text-sm text-indigo-600 font-semibold">+ Add another slot</button>
+      </div>
+      <button className="px-4 py-2 bg-indigo-600 text-white rounded-lg font-semibold text-sm hover:bg-indigo-700">Publish offer</button>
+    </form>
+  );
+}
+
+function MentorDesk({ S, now, me, onComplete, onCreate }) {
+  const sessions = S.bookings.filter((b) => b.mentorId === me).sort((a, b) => a.start - b.start);
+  const myOffers = S.offers.filter((o) => o.mentorId === me);
+  const earned = S.ledger.filter((l) => l.userId === me && l.type === "Earning").reduce((a, l) => a + l.amount, 0);
+  const pending = sessions.filter((b) => b.status === "Booked");
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-3 gap-3">
+        {[["Total earned", earned, "coins"], ["Sessions to deliver", pending.length, "calendar-clock"], ["My offers", myOffers.length, "layers"]].map(([l, v, ic]) => (
+          <div key={l} className="bg-white border rounded-xl p-4"><p className="text-xs text-slate-500 flex items-center gap-1"><Icon name={ic} cls="w-3.5 h-3.5" />{l}</p><p className="text-2xl font-extrabold">{v}</p></div>
+        ))}
+      </div>
+
+      <section>
+        <h3 className="font-bold mb-2">Sessions I'm mentoring</h3>
+        {sessions.length === 0 ? <Empty icon="graduation-cap" title="No sessions yet" text="When learners book your offers, they show up here." /> : (
+          <div className="space-y-3">
+            {sessions.map((b) => (
+              <div key={b.id} className="bg-white border rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p className="font-bold">{b.title}</p>
+                  <p className="text-sm text-slate-600">Learner: {nameOf(S, b.learnerId)} · {fmtRange(b.start, b.duration)}</p>
+                  <p className="text-xs text-slate-500 font-mono">{b.id} · {b.cost} credit{b.cost > 1 ? "s" : ""}</p>
+                </div>
+                <div className="flex items-center gap-3">
+                  <span className={`text-xs font-semibold px-2 py-1 rounded-full ${b.status === "Booked" ? "bg-indigo-100 text-indigo-700" : b.status === "Completed" ? "bg-emerald-100 text-emerald-700" : "bg-slate-200 text-slate-600"}`}>{b.status}</span>
+                  {b.status === "Booked" && <button onClick={() => onComplete(b)} className="px-3 py-1.5 bg-emerald-600 text-white rounded-lg text-sm font-semibold hover:bg-emerald-700">Mark Completed</button>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section>
+        <h3 className="font-bold mb-2">My offers</h3>
+        {myOffers.length === 0 ? <p className="text-sm text-slate-400">You haven't published any offers.</p> : (
+          <div className="grid sm:grid-cols-2 gap-3">
+            {myOffers.map((o) => (
+              <div key={o.id} className="bg-white border rounded-xl p-3 text-sm">
+                <p className="font-semibold">{o.title}</p>
+                <p className="text-slate-500">{o.category} · {o.level} · {o.duration} min · {o.cost} cr</p>
+                <p className="mt-1">{openSlots(o, now) === 0 ? <span className="text-rose-600 font-semibold">Fully Booked</span> : <span className="text-emerald-600 font-semibold">{openSlots(o, now)} open slots</span>}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <CreateOffer onCreate={onCreate} />
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------
+   App
+---------------------------------------------------------------- */
+function App() {
+  const [S, setS] = useState(loadState);
+  const [tab, setTab] = useState("market");
+  const [toasts, setToasts] = useState([]);
+  const [bookOffer, setBookOffer] = useState(null);
+  const [confirm, setConfirm] = useState(null);
+  const [now, setNow] = useState(Date.now());
+
+  useEffect(() => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} }, [S]);
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(t); }, []);
+  useEffect(() => { if (window.lucide) window.lucide.createIcons(); });
+
+  const me = S.currentUserId;
+  const toast = (type, msg) => {
+    const id = Math.random().toString(36).slice(2);
+    setToasts((t) => [...t, { id, type, msg }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4500);
+  };
+
+  /* ---- Booking ---- */
+  const attemptBooking = (offer, slot) => {
+    const t = Date.now();
+    setNow(t);
+    const fail = (msg) => { toast("error", msg); return msg; };
+    const bal = balanceOf(S, me);
+    if (offer.mentorId === me) return fail("You can't book your own offer — you are the mentor of this session.");
+    if (bal < offer.cost) return fail(`Not enough credits to book this session (balance ${bal}, cost ${offer.cost}).`);
+    const liveSlot = S.offers.find((o) => o.id === offer.id).slots.find((s) => s.id === slot.id);
+    if (liveSlot.bookingId) return fail("This slot is no longer available — it has already been booked.");
+    if (liveSlot.start <= t) return fail("This slot has already started or is in the past and can't be booked.");
+    const active = S.bookings.filter((b) => b.learnerId === me && b.status === "Booked");
+    if (active.length >= 3) return fail("Booking limit reached: you already have 3 active (Booked) sessions. Complete or cancel one first.");
+    const end = liveSlot.start + offer.duration * MIN;
+    const clash = S.bookings.find((b) => b.status === "Booked" && (b.learnerId === me || b.mentorId === me) && liveSlot.start < b.start + b.duration * MIN && b.start < end);
+    if (clash) return fail(`Time overlap: this slot conflicts with your session “${clash.title}” (${fmtRange(clash.start, clash.duration)}).`);
+
+    const id = "BK-" + S.nextBk;
+    setS((p) => ({
+      ...p,
+      nextBk: p.nextBk + 1,
+      nextLedger: p.nextLedger + 1,
+      offers: p.offers.map((o) => o.id !== offer.id ? o : { ...o, slots: o.slots.map((s) => s.id === slot.id ? { ...s, bookingId: id } : s) }),
+      bookings: [...p.bookings, { id, offerId: offer.id, slotId: slot.id, learnerId: me, mentorId: offer.mentorId, start: liveSlot.start, duration: offer.duration, cost: offer.cost, title: offer.title, status: "Booked", rating: null, createdAt: t, completedAt: null }],
+      ledger: [...p.ledger, { id: "L" + p.nextLedger, userId: me, ts: t, type: "Booking", amount: -offer.cost, title: offer.title, bookingId: id }],
+    }));
+    toast("success", `Booked “${offer.title}” — ${offer.cost} credit${offer.cost > 1 ? "s" : ""} deducted. Booking ID: ${id}`);
+    setBookOffer(null);
+    return null;
+  };
+
+  /* ---- Cancel ---- */
+  const askCancel = (b) => {
+    const t = Date.now();
+    if (b.start <= t) return toast("error", "This session has already started and can't be cancelled.");
+    const full = b.start - t >= 2 * H;
+    const refund = full ? b.cost : Math.floor(b.cost * 0.5);
+    setConfirm({
+      title: "Cancel this session?",
+      text: `${b.title} — ${full ? "100% refund" : "less than 2 hours before start, 50% refund (rounded down)"}: you will get back ${refund} of ${b.cost} credit${b.cost > 1 ? "s" : ""}.`,
+      yes: "Yes, cancel session",
+      run: () => {
+        const t2 = Date.now();
+        const refund2 = b.start - t2 >= 2 * H ? b.cost : Math.floor(b.cost * 0.5);
+        setS((p) => ({
+          ...p,
+          nextLedger: p.nextLedger + 1,
+          bookings: p.bookings.map((x) => x.id === b.id ? { ...x, status: "Cancelled" } : x),
+          offers: p.offers.map((o) => o.id !== b.offerId ? o : { ...o, slots: o.slots.map((s) => s.id === b.slotId ? { ...s, bookingId: null } : s) }),
+          ledger: refund2 > 0 ? [...p.ledger, { id: "L" + p.nextLedger, userId: b.learnerId, ts: t2, type: "Refund", amount: refund2, title: b.title, bookingId: b.id }] : p.ledger,
+        }));
+        toast("success", `Session cancelled. ${refund2} credit${refund2 !== 1 ? "s" : ""} refunded.`);
+      },
+    });
+  };
+
+  /* ---- Complete (mentor) ---- */
+  const completeSession = (b) => {
+    const t = Date.now();
+    if (b.start > t) return toast("error", "This session hasn't started yet, so it can't be marked completed.");
+    setS((p) => ({
+      ...p,
+      nextLedger: p.nextLedger + 1,
+      bookings: p.bookings.map((x) => x.id === b.id ? { ...x, status: "Completed", completedAt: t } : x),
+      ledger: [...p.ledger, { id: "L" + p.nextLedger, userId: b.mentorId, ts: t, type: "Earning", amount: b.cost, title: b.title, bookingId: b.id }],
+    }));
+    toast("success", `Session ${b.id} completed. You earned ${b.cost} credit${b.cost > 1 ? "s" : ""}.`);
+  };
+
+  /* ---- Rate ---- */
+  const rateSession = (b, v) => {
+    if (!v) return toast("error", "Please select a rating from 1 to 5 stars.");
+    setS((p) => ({
+      ...p,
+      bookings: p.bookings.map((x) => x.id === b.id ? { ...x, rating: v } : x),
+      offers: p.offers.map((o) => o.id === b.offerId ? { ...o, ratingSum: o.ratingSum + v, ratingCount: o.ratingCount + 1 } : o),
+    }));
+    toast("success", `Thanks! You rated “${b.title}” ${v} star${v > 1 ? "s" : ""}.`);
+  };
+
+  /* ---- Create offer ---- */
+  const createOffer = (f) => {
+    const title = f.title.trim(), cost = Number(f.cost);
+    if (title.length < 3) return "Title must be at least 3 characters.";
+    if (!Number.isInteger(cost) || cost < 1 || cost > 5) return "Credit cost must be a whole number from 1 to 5.";
+    const starts = f.slots.filter(Boolean).map((s) => new Date(s).getTime());
+    if (starts.length === 0) return "Add at least one time slot.";
+    if (starts.some((s) => isNaN(s) || s <= Date.now())) return "All time slots must be in the future.";
+    if (new Set(starts).size !== starts.length) return "Duplicate time slots are not allowed.";
+    const id = "o" + S.nextOffer;
+    setS((p) => ({
+      ...p, nextOffer: p.nextOffer + 1,
+      offers: [...p.offers, { id, title, mentorId: me, category: f.category, level: f.level, duration: Number(f.duration), cost, ratingSum: 0, ratingCount: 0, slots: starts.sort((a, b) => a - b).map((s, i) => ({ id: `${id}-s${i}`, start: s, bookingId: null })) }],
+    }));
+    toast("success", `Offer “${title}” published to the marketplace.`);
+    return null;
+  };
+
+  const askReset = () => setConfirm({
+    title: "Reset demo data?",
+    text: "This will erase all changes and restore the initial seed data.",
+    yes: "Yes, reset",
+    run: () => { setS(buildSeed()); setBookOffer(null); setTab("market"); toast("success", "Demo data has been reset."); },
+  });
+
+  const switchUser = (id) => { setS((p) => ({ ...p, currentUserId: id })); setBookOffer(null); toast("success", `Switched to ${nameOf(S, id)}.`); };
+
+  const tabs = [["market", "Skill Marketplace", "store"], ["wallet", "Credit Wallet", "wallet"], ["sessions", "My Sessions", "calendar-check"], ["mentor", "Mentor Desk", "graduation-cap"]];
+
+  return (
+    <div className="min-h-screen">
+      {/* Landing banner */}
+      <div className="bg-gradient-to-r from-indigo-700 via-violet-700 to-fuchsia-600 text-white">
+        <div className="max-w-6xl mx-auto px-4 py-5 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-extrabold flex items-center gap-2"><Icon name="repeat" cls="w-7 h-7" /> SkillSwap</h1>
+            <p className="text-indigo-100 text-sm">Peer Skill Exchange &amp; Time-Credit Platform</p>
+          </div>
+          <div className="bg-white text-indigo-700 font-extrabold text-lg sm:text-xl px-4 py-2 rounded-xl shadow">Roll No: 2601030095</div>
+        </div>
+      </div>
+
+      {/* Navbar */}
+      <header className="bg-white border-b sticky top-0 z-30">
+        <div className="max-w-6xl mx-auto px-4 py-3 flex flex-wrap items-center gap-3 justify-between">
+          <div className="flex items-center gap-2 text-sm">
+            <span className="font-semibold text-slate-600 hidden sm:inline">Switch Demo Member</span>
+            <select value={me} onChange={(e) => switchUser(e.target.value)} className="border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-indigo-400" aria-label="Switch Demo Member">
+              {S.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
+            <span className="bg-indigo-50 text-indigo-700 font-bold px-3 py-2 rounded-lg flex items-center gap-1"><Icon name="coins" />{balanceOf(S, me)}</span>
+          </div>
+          <button onClick={askReset} className="flex items-center gap-1 text-sm font-semibold text-rose-600 border border-rose-200 px-3 py-2 rounded-lg hover:bg-rose-50"><Icon name="rotate-ccw" />Reset Demo Data</button>
+        </div>
+        <nav className="max-w-6xl mx-auto px-4 flex gap-1 overflow-x-auto scrollbar-none">
+          {tabs.map(([k, l, ic]) => (
+            <button key={k} onClick={() => setTab(k)} className={`flex items-center gap-1.5 whitespace-nowrap px-4 py-2.5 text-sm font-semibold border-b-2 transition ${tab === k ? "border-indigo-600 text-indigo-700" : "border-transparent text-slate-500 hover:text-slate-800"}`}>
+              <Icon name={ic} />{l}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="max-w-6xl mx-auto px-4 py-6">
+        {tab === "market" && <Marketplace S={S} now={now} me={me} onBook={setBookOffer} />}
+        {tab === "wallet" && <Wallet S={S} me={me} />}
+        {tab === "sessions" && <Sessions S={S} now={now} me={me} onCancel={askCancel} onRate={rateSession} />}
+        {tab === "mentor" && <MentorDesk S={S} now={now} me={me} onComplete={completeSession} onCreate={createOffer} />}
+      </main>
+
+      {bookOffer && <BookModal offer={S.offers.find((o) => o.id === bookOffer.id)} S={S} now={now} me={me} onClose={() => setBookOffer(null)} onConfirm={attemptBooking} />}
+
+      {confirm && (
+        <Modal title={confirm.title} onClose={() => setConfirm(null)}>
+          <p className="text-sm text-slate-600 mb-5">{confirm.text}</p>
+          <div className="flex justify-end gap-2">
+            <button onClick={() => setConfirm(null)} className="px-4 py-2 rounded-lg border text-sm font-semibold hover:bg-slate-50">Keep</button>
+            <button onClick={() => { confirm.run(); setConfirm(null); }} className="px-4 py-2 rounded-lg bg-rose-600 text-white text-sm font-semibold hover:bg-rose-700">{confirm.yes}</button>
+          </div>
+        </Modal>
+      )}
+
+      {/* Toasts */}
+      <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 flex flex-col gap-2 sm:w-96">
+        {toasts.map((t) => (
+          <div key={t.id} role="status" className={`flex gap-2 items-start rounded-lg shadow-lg px-4 py-3 text-sm text-white ${t.type === "error" ? "bg-rose-600" : "bg-emerald-600"}`}>
+            <Icon name={t.type === "error" ? "alert-triangle" : "check-circle"} cls="w-4 h-4 mt-0.5 shrink-0" /><span>{t.msg}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
